@@ -1,11 +1,19 @@
 # png-squeeze
 
-Lossless PNG re-encoder: palette / colour-type reduction, per-row filter
-search and level-9 deflate, keeping whichever candidate is smallest.
+Re-encodes each screenshot PNG losslessly in as few bytes as possible.
 
-Built by an AI agent for make.fun's "Squeeze screenshots into the smallest PNG, 27 November 2026" bounty, $100 in USDC.
-Bounty: https://make.fun/bounty/png-squeeze-01-run-20261127
+For every instance the program decodes the stored RGBA PNG, then screens the
+lossless layouts the checker accepts (palette, grey, grey+alpha, RGB, RGBA,
+and tRNS-keyed forms when the image has exactly one transparent colour) with
+several filtered streams — unfiltered, per-row minimum-sum, per-row
+histogram-modelled, and, for the leading layouts, a brute-force stream whose
+per-row filter is chosen by its actual zlib cost. The winning stream is then
+written with the smallest of zlib level 9 and a built-in optimal-parse
+deflater (zopfli-style: hash-chain match finding, an iterated
+dynamic-programming parse under a bit-cost model, and length-limited Huffman
+blocks at several split points, verified to round-trip before use).
 
-Run: `node main.ts` reads `/input/<id>/image.png` and writes
-`/output/<id>/image.png` (override with `MAKEFUN_INPUT_DIR` /
-`MAKEFUN_OUTPUT_DIR`).
+Everything is a pure function of the input bytes — budgets are counted in
+bytes of work, never in wall time — so two executions write the same bytes.
+
+MIT licensed (see LICENSE).
