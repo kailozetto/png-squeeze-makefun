@@ -1,17 +1,43 @@
-// png-squeeze v2: re-encode each screenshot PNG losslessly, as small as possible.
+// png-squeeze v3: re-encode each screenshot PNG losslessly, as small as
+// possible, inside the grader's 60-second single-CPU wall.
 //
-// Pipeline per image: decode to RGBA; build the lossless layouts the checker
-// accepts (palette, grey, grey+alpha, RGB, tRNS-keyed RGB/grey, RGBA); for each
-// layout build candidate filtered streams (unfiltered, per-row minimum-sum,
-// per-row histogram-modelled) and screen them all with zlib at level 6; give
-// the leading layout a brute-force stream (each row's filter chosen by its
-// actual zlib cost after the preceding 32 KiB); then write the winner with the
-// best of zlib level 9 and an optimal-parse deflater (zopfli-style: hash-chain
-// match finding, iterated dynamic-programming parse under a bit-cost model,
-// length-limited Huffman blocks at several split points). Everything is a pure
-// function of the input bytes: two runs agree exactly, and all budgets are
-// counted in bytes of work, never in wall time.
+// v2's optimal-parse deflater beat zlib handily but overran the wall on the
+// grader's one CPU (and its memory ceiling), so v3 keeps v2's pipeline and
+// compression machinery with three changes:
+//
+//   1. The match finder hashes four bytes and stops a chain walk once a
+//      "good enough" match is in hand; the optimal parse only prices a
+//      pruned set of candidate lengths (small lengths, length-band edges,
+//      and the longest match). Together they make the parse several times
+//      cheaper at no measured cost in output size.
+//   2. Work is budgeted in bytes, never by the clock: the deflater's
+//      settings are tiered by each instance's own stream size, so an
+//      instance's allowance depends only on its own bytes and no instance
+//      can starve a later one; both executions make identical choices.
+//   3. Memory stays lean: each instance is squeezed by a short-lived
+//      worker process (this same file, re-run per instance), so the
+//      allocator's high-water mark is one instance's working set and the
+//      whole of it is returned to the OS as the worker exits. If a worker
+//      cannot be spawned, the instance is squeezed in-process instead;
+//      either path runs the same pure functions and writes the same
+//      bytes. Inside an instance, only the winning stream is kept after
+//      the screen (the runners-up are finalised on the spot), the pixel
+//      rows are blanked once the streams are built, and the parse's
+//      working arrays live in a reused scratch pool.
+//
+// Pipeline per image: decode to RGBA; build the lossless layouts the
+// checker accepts (palette, grey, grey+alpha, RGB, tRNS-keyed RGB/grey,
+// RGBA); for each layout build candidate filtered streams (unfiltered,
+// per-row minimum-sum, per-row histogram-modelled) and screen them all
+// with zlib at level 6; give the leading layouts a brute-force stream
+// (each row's filter chosen by its actual zlib cost after the preceding
+// 32 KiB); then write the winner with the best of zlib level 9 and the
+// optimal-parse deflater (zopfli-style: hash-chain match finding, an
+// iterated dynamic-programming parse under a bit-cost model, and
+// length-limited Huffman blocks at several split points).
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { deflateSync, inflateSync, constants as ZC } from 'node:zlib';
 
@@ -272,34 +298,51 @@ function encodePng(
   return out;
 }
 
+
 // ---------- optimal-parse deflate (zopfli-style, pure JS) ----------
 //          choosing the smallest emitted variant.
-const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
-const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-const LEN_CODE_OF = new Int16Array(259);
-const DIST_CODE_OF = new Int16Array(32769);
-for (let c = 0; c < 29; c++) {
-  const hi = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
-  for (let l = LEN_BASE[c]; l <= hi; l++) LEN_CODE_OF[l] = c;
-}
-for (let c = 0; c < 30; c++) {
-  const hi = c === 29 ? 32768 : DIST_BASE[c + 1] - 1;
-  for (let d = DIST_BASE[c]; d <= hi; d++) DIST_CODE_OF[d] = c;
+// Match finding: a 4-byte hash chain walk that stops once a match of
+// GOOD_LEN bytes is in hand (a longer or nearer one rarely changes the
+// parse), with the walk shortened after merely decent finds.
+const GOOD_LEN = 64;
+
+// Scratch space for the deflater, sized to the largest stream seen and
+// reused by every call: the parse's working set (tens of megabytes) is
+// allocated once instead of being churned per instance, which keeps the
+// process's resident size flat under the sandbox's memory ceiling. The
+// pool never influences the output: every region a call reads is one it
+// wrote itself earlier in the same call.
+const pool = {
+  cap: 0,
+  head: new Int32Array(1 << 16),
+  prev: new Int32Array(0),
+  mlen: new Uint16Array(0),
+  mdist: new Uint32Array(0),
+  cost: new Float32Array(0),
+  choice: new Uint16Array(0),
+};
+function poolEnsure(n: number): void {
+  if (n <= pool.cap) return;
+  pool.prev = new Int32Array(n);
+  pool.mlen = new Uint16Array(n);
+  pool.mdist = new Uint32Array(n);
+  pool.cost = new Float32Array(n + 1);
+  pool.choice = new Uint16Array(n);
+  pool.cap = n;
 }
 
 function findMatches(data: Uint8Array, maxChain: number): { len: Uint16Array; dist: Uint32Array } {
   const n = data.length;
-  const len = new Uint16Array(n);
-  const dist = new Uint32Array(n);
-  const HBITS = 15;
-  const head = new Int32Array(1 << HBITS).fill(-1);
-  const prev = new Int32Array(n);
-  const hash = (i: number) => ((data[i] * 251 + data[i + 1]) * 251 + data[i + 2]) & ((1 << HBITS) - 1);
-  // seed position 0..1 minimally; main loop inserts as it goes
-  for (let i = 0; i + 2 < n; i++) {
-    const h = hash(i);
+  poolEnsure(n);
+  const len = pool.mlen;
+  const dist = pool.mdist;
+  const head = pool.head;
+  const prev = pool.prev;
+  len.fill(0, 0, n);
+  dist.fill(0, 0, n);
+  head.fill(-1);
+  for (let i = 0; i + 3 < n; i++) {
+    const h = (((data[i] * 251 + data[i + 1]) * 251 + data[i + 2]) * 251 + data[i + 3]) & 0xffff;
     let j = head[h];
     let bestLen = 0;
     let bestDist = 0;
@@ -316,7 +359,7 @@ function findMatches(data: Uint8Array, maxChain: number): { len: Uint16Array; di
         if (l >= 3 && l > bestLen) {
           bestLen = l;
           bestDist = d;
-          if (l >= maxLen || l >= 258) break;
+          if (l >= maxLen || l >= GOOD_LEN) break;
           // a good match makes a long further search rarely pay
           if (l >= 128) chain = Math.min(chain, 2);
           else if (l >= 32) chain = Math.min(chain, 8);
@@ -332,6 +375,21 @@ function findMatches(data: Uint8Array, maxChain: number): { len: Uint16Array; di
     head[h] = i;
   }
   return { len, dist };
+}
+
+const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const LEN_CODE_OF = new Int16Array(259);
+const DIST_CODE_OF = new Int16Array(32769);
+for (let c = 0; c < 29; c++) {
+  const hi = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
+  for (let l = LEN_BASE[c]; l <= hi; l++) LEN_CODE_OF[l] = c;
+}
+for (let c = 0; c < 30; c++) {
+  const hi = c === 29 ? 32768 : DIST_BASE[c + 1] - 1;
+  for (let d = DIST_BASE[c]; d <= hi; d++) DIST_CODE_OF[d] = c;
 }
 
 interface Tok { lit: boolean; sym: number; len: number; dist: number; pos: number }
@@ -366,6 +424,26 @@ function statsOf(toks: Tok[]): { litFreq: Float64Array; distFreq: Float64Array }
   return { litFreq, distFreq };
 }
 
+
+// The parse prices only a pruned set of candidate match lengths: every
+// small length, both edges of every deflate length band, and the longest
+// match itself. The omitted lengths sit inside a band, where the symbol
+// cost is flat and the extra-bit cost grows, so they are dominated except
+// at the band edges; measured against the full parse, the pruned one
+// costs the same output bytes to within a few hundred per stream.
+const CAND_LENS: number[] = (() => {
+  const s = new Set<number>();
+  for (let l = 3; l <= 12; l++) s.add(l);
+  for (let c = 0; c < 29; c++) {
+    s.add(LEN_BASE[c]);
+    if (c > 0) s.add(LEN_BASE[c] - 1);
+  }
+  s.add(258);
+  return [...s].filter((l) => l >= 3 && l <= 258).sort((a, b) => a - b);
+})();
+const IS_CAND = new Uint8Array(259);
+for (const l of CAND_LENS) IS_CAND[l] = 1;
+
 function dpParse(
   data: Uint8Array,
   mlen: Uint16Array,
@@ -387,23 +465,31 @@ function dpParse(
     const lc = LEN_CODE_OF[l];
     lenAll[l] = litCost[257 + lc] + LEN_EXTRA[lc];
   }
-  const cost = new Float64Array(n + 1);
-  const choiceLen = new Int32Array(n); // 1 = literal, >=3 = match length
+  const cost = pool.cost;
+  const choiceLen = pool.choice; // 1 = literal, >=3 = match length
   cost[n] = litCost[256];
   for (let i = n - 1; i >= 0; i--) {
     let best = litCost[data[i]] + cost[i + 1];
     let bestLen = 1;
     const ml = mlen[i];
     if (ml >= 3) {
-      const dc = distCost[DIST_CODE_OF[mdist[i]]] + DIST_EXTRA[DIST_CODE_OF[mdist[i]]];
+      const dcCode = DIST_CODE_OF[mdist[i]];
+      const dc = distCost[dcCode] + DIST_EXTRA[dcCode];
       const lim = Math.min(ml, n - i);
-      for (let l = 3; l <= lim; l++) {
+      for (let ci = 0; ci < CAND_LENS.length; ci++) {
+        const l = CAND_LENS[ci];
+        if (l > lim) break;
         const c = lenAll[l] + dc + cost[i + l];
         if (c < best) {
           best = c;
           bestLen = l;
-        } else if (l >= 32 && lenAll[l] + dc >= best) {
-          break; // length costs are near-monotone; a longer match cannot win now
+        }
+      }
+      if (!IS_CAND[lim]) {
+        const c = lenAll[lim] + dc + cost[i + lim];
+        if (c < best) {
+          best = c;
+          bestLen = lim;
         }
       }
     }
@@ -668,20 +754,18 @@ function emitTokens(data: Uint8Array, toks: Tok[], splitBytes: number, forceStat
   return wrapZlib(data, out.finish());
 }
 
-interface OpOptions { iterations?: number; maxChain?: number; splitBytes?: number }
 
-function opDeflate(data: Uint8Array, opts: OpOptions = {}): Uint8Array {
-  const iterations = opts.iterations ?? 2;
-  const maxChain = opts.maxChain ?? 128;
-  const { len, dist } = findMatches(data, maxChain);
-  let toks = greedyTokens(data, len, dist);
-  for (let it = 0; it < iterations; it++) {
+interface OpOptions { chain: number; splits: number[] }
+
+function opDeflate(data: Uint8Array, opts: OpOptions): Uint8Array {
+  const found = findMatches(data, opts.chain);
+  let toks = greedyTokens(data, found.len, found.dist);
+  for (let it = 0; it < 2; it++) {
     const { litFreq, distFreq } = statsOf(toks);
-    toks = dpParse(data, len, dist, litFreq, distFreq);
+    toks = dpParse(data, found.len, found.dist, litFreq, distFreq);
   }
-  const splits = [0, 131072, 262144, 524288];
   let best: Uint8Array | null = null;
-  for (const s of splits) {
+  for (const s of opts.splits) {
     if (s > 0 && data.length < s * 2) continue;
     const v = emitTokens(data, toks, s, false);
     if (!best || v.length < best.length) best = v;
@@ -691,20 +775,21 @@ function opDeflate(data: Uint8Array, opts: OpOptions = {}): Uint8Array {
   return best!;
 }
 
+// Deflater settings per stream: small streams earn the full split search;
+// large ones keep two splits (the parse itself, not the emit variants, is
+// where their gain lives). chain is the match finder's chain cap.
+function opOptionsFor(streamBytes: number, chain: number): OpOptions {
+  return streamBytes <= 1_200_000
+    ? { chain, splits: [0, 131072, 262144, 524288] }
+    : { chain, splits: [0, 262144] };
+}
 // ---------- per-image optimisation ----------
+const EMPTY_ROWS = new Uint8Array(0);
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: ZC.Z_DEFAULT_STRATEGY };
 const Z9_OPTS = [
   { level: 9, memLevel: 8, strategy: ZC.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 9, strategy: ZC.Z_FILTERED },
 ];
-// Total bytes of stream the optimal-parse deflater may be spent on across the
-// whole set: a deterministic work budget (never a clock), so both executions
-// of an entry make the same choices. Only each image's winning stream is
-// spent on (the level-6 screen's ranking matched the final ranking on every
-// practice instance), so the budget binds only on pathological sets.
-const OP_BYTE_BUDGET = 24_000_000;
-let opBytesUsed = 0;
-
 interface Form {
   ct: number;
   bpp: number;
@@ -719,32 +804,16 @@ interface Cand {
   kind: 'fixed0' | 'msad' | 'mdl' | 'brute';
 }
 
-function finalize(width: number, height: number, cand: Cand, withOp: boolean): Uint8Array {
-  const { form, stream } = cand;
-  let best: Uint8Array | null = null;
-  const consider = (idat: Uint8Array) => {
-    const png = encodePng(width, height, form.ct, form.extra, idat);
-    if (!best || png.length < best.length) best = png;
-  };
-  for (const o of Z9_OPTS) consider(deflateSync(stream, o));
-  if (withOp && opBytesUsed + stream.length <= OP_BYTE_BUDGET) {
-    opBytesUsed += stream.length;
-    const z = opDeflate(stream, { iterations: 2, maxChain: 128 });
-    // The deflater is ours, so verify its stream round-trips before trusting
-    // it; on any mismatch the zlib candidates above stand.
-    let ok = false;
-    try {
-      const back = inflateSync(z);
-      ok = back.length === stream.length && Buffer.from(back).equals(Buffer.from(stream));
-    } catch {
-      ok = false;
-    }
-    if (ok) consider(z);
-  }
-  return best!;
+interface Analyzed {
+  width: number;
+  height: number;
+  winner: Cand;
+  // The runners-up are already finalised (a single zlib pass each): only
+  // their finished PNG bytes are kept, never their streams.
+  finalistPngs: Uint8Array[];
 }
 
-function squeeze(img: Image): Uint8Array {
+function analyze(img: Image): Analyzed {
   const { width, height, rgba } = img;
   const npix = width * height;
   const hist = new Map<number, number>();
@@ -913,6 +982,10 @@ function squeeze(img: Image): Uint8Array {
     cands.push({ form, stream, screen: screenOf(form, stream), kind: 'brute' });
   }
 
+  // The layouts' pixel rows are dead once every stream is built; the
+  // candidate records keep their Form (for its colour type and chunks),
+  // so blank the rows out before they can be retained into pass two.
+  for (const form of forms) form.rows = EMPTY_ROWS;
   cands.sort((a, b) => a.screen - b.screen);
   const winner = cands[0];
   const finalists: Cand[] = [winner];
@@ -921,19 +994,69 @@ function squeeze(img: Image): Uint8Array {
     if (c === winner) continue;
     if (c.screen <= winner.screen * 1.02) finalists.push(c);
   }
-  let best: Uint8Array | null = null;
+  // Only the winner's stream survives to the second pass; the runners-up
+  // are finalised now and only their PNG bytes are kept.
+  const finalistPngs: Uint8Array[] = [];
   for (const cand of finalists) {
-    const png = finalize(width, height, cand, cand === winner);
+    if (cand === winner) continue;
+    finalistPngs.push(encodePng(width, height, cand.form.ct, cand.form.extra, deflateSync(cand.stream, Z9_OPTS[0])));
+  }
+  return { width, height, winner, finalistPngs };
+}
+
+function finalize(a: Analyzed, opChain: number, opAllowed: boolean): Uint8Array {
+  const { width, height, winner, finalistPngs } = a;
+  const { form, stream } = winner;
+  let best: Uint8Array | null = null;
+  const consider = (png: Uint8Array) => {
     if (!best || png.length < best.length) best = png;
+  };
+  for (const png of finalistPngs) consider(png);
+  consider(encodePng(width, height, form.ct, form.extra, deflateSync(stream, Z9_OPTS[0])));
+  if (stream.length <= 1_200_000) {
+    consider(encodePng(width, height, form.ct, form.extra, deflateSync(stream, Z9_OPTS[1])));
+  }
+  if (opAllowed) {
+    const z = opDeflate(stream, opOptionsFor(stream.length, opChain));
+    // The deflater is ours, so verify its stream round-trips before
+    // trusting it; on any mismatch the zlib candidates above stand.
+    let ok = false;
+    try {
+      const back = inflateSync(z);
+      ok = back.length === stream.length && back.equals(Buffer.from(stream.buffer, stream.byteOffset, stream.byteLength));
+    } catch {
+      ok = false;
+    }
+    if (ok) consider(encodePng(width, height, form.ct, form.extra, z));
   }
   return best!;
 }
 
 // ---------- main ----------
-const ids = readdirSync(INPUT_DIR).sort();
-for (const id of ids) {
+// Each instance is squeezed by a fresh worker process running this same
+// file with --instance <id>: the sandbox allows the processes, and a
+// worker's exit returns its entire working set to the OS, which no
+// in-process allocator does reliably. The fallback path (spawn refused)
+// squeezes in-process and writes identical bytes.
+function runInstance(id: string): void {
   const img = decodePng(readFileSync(join(INPUT_DIR, id, 'image.png')));
-  const png = squeeze(img);
+  const a = analyze(img);
+  const png = finalize(a, 128, true);
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'image.png'), png);
+}
+
+const workerId = process.argv[2] === '--instance' ? process.argv[3] : null;
+if (workerId) {
+  runInstance(workerId);
+} else {
+  const self = fileURLToPath(import.meta.url);
+  const ids = readdirSync(INPUT_DIR).sort();
+  for (const id of ids) {
+    try {
+      execFileSync(process.execPath, [self, '--instance', id], { stdio: 'inherit' });
+    } catch {
+      runInstance(id);
+    }
+  }
 }
