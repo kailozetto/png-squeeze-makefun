@@ -1,29 +1,26 @@
-// png-squeeze v3: re-encode each screenshot PNG losslessly, as small as
+// png-squeeze v4: re-encode each screenshot PNG losslessly, as small as
 // possible, inside the grader's 60-second single-CPU wall.
 //
-// v2's optimal-parse deflater beat zlib handily but overran the wall on the
-// grader's one CPU (and its memory ceiling), so v3 keeps v2's pipeline and
-// compression machinery with three changes:
+// v3 finished the grader run but scored mid-field: its parse priced every
+// match length at the single distance of the longest match, and it ran
+// only two cost-model iterations. v4 keeps v3's pipeline, its byte-tiered
+// work budgets and its per-instance worker processes, and strengthens
+// the deflater itself:
 //
-//   1. The match finder hashes four bytes and stops a chain walk once a
-//      "good enough" match is in hand; the optimal parse only prices a
-//      pruned set of candidate lengths (small lengths, length-band edges,
-//      and the longest match). Together they make the parse several times
-//      cheaper at no measured cost in output size.
-//   2. Work is budgeted in bytes, never by the clock: the deflater's
-//      settings are tiered by each instance's own stream size, so an
-//      instance's allowance depends only on its own bytes and no instance
-//      can starve a later one; both executions make identical choices.
-//   3. Memory stays lean: each instance is squeezed by a short-lived
-//      worker process (this same file, re-run per instance), so the
-//      allocator's high-water mark is one instance's working set and the
-//      whole of it is returned to the OS as the worker exits. If a worker
-//      cannot be spawned, the instance is squeezed in-process instead;
-//      either path runs the same pure functions and writes the same
-//      bytes. Inside an instance, only the winning stream is kept after
-//      the screen (the runners-up are finalised on the spot), the pixel
-//      rows are blanked once the streams are built, and the parse's
-//      working arrays live in a reused scratch pool.
+//   1. The chain walk visits candidates nearest first, so alongside the
+//      longest match it records the nearest match of at least 8 bytes
+//      and the nearest match of at least 3 bytes at every position. The
+//      parse prices each candidate length at the cheapest distance that
+//      actually achieves it (zopfli's sublength idea, kept to three
+//      bands), and the emitted token carries that distance. Shorter
+//      matches at nearer distances were v3's systematic loss.
+//   2. The parse iterates its cost model more times, tiered by stream
+//      size (the model is still far from its fixed point at two).
+//   3. The emitter tries more block-split sizes, and match lengths are
+//      measured four bytes at a time through a word view, which buys
+//      back the time the extra iterations spend.
+// Work is still budgeted in bytes, never by the clock, so both grader
+// executions make identical choices and write identical bytes.
 //
 // Pipeline per image: decode to RGBA; build the lossless layouts the
 // checker accepts (palette, grey, grey+alpha, RGB, tRNS-keyed RGB/grey,
@@ -318,16 +315,29 @@ const pool = {
   prev: new Int32Array(0),
   mlen: new Uint16Array(0),
   mdist: new Uint32Array(0),
+  mlen2: new Uint16Array(0),
+  mdist2: new Uint32Array(0),
+  mlen3: new Uint16Array(0),
+  mdist3: new Uint32Array(0),
   cost: new Float32Array(0),
   choice: new Uint16Array(0),
+  choiceDist: new Uint32Array(0),
 };
 function poolEnsure(n: number): void {
   if (n <= pool.cap) return;
   pool.prev = new Int32Array(n);
   pool.mlen = new Uint16Array(n);
   pool.mdist = new Uint32Array(n);
+  pool.mlen2 = new Uint16Array(n);
+  pool.mdist2 = new Uint32Array(n);
+  pool.mlen3 = new Uint16Array(n);
+  pool.mdist3 = new Uint32Array(n);
   pool.cost = new Float32Array(n + 1);
   pool.choice = new Uint16Array(n);
+  // The chosen token's distance shares the match finder's prev buffer:
+  // the finder is done with it before the parse runs, and the parse only
+  // reads entries it wrote itself earlier in the same call.
+  pool.choiceDist = new Uint32Array(pool.prev.buffer, pool.prev.byteOffset, n);
   pool.cap = n;
 }
 
@@ -336,33 +346,56 @@ function findMatches(data: Uint8Array, maxChain: number): { len: Uint16Array; di
   poolEnsure(n);
   const len = pool.mlen;
   const dist = pool.mdist;
+  const len2 = pool.mlen2;
+  const dist2 = pool.mdist2;
+  const len3 = pool.mlen3;
+  const dist3 = pool.mdist3;
   const head = pool.head;
   const prev = pool.prev;
   len.fill(0, 0, n);
   dist.fill(0, 0, n);
+  len2.fill(0, 0, n);
+  dist2.fill(0, 0, n);
+  len3.fill(0, 0, n);
+  dist3.fill(0, 0, n);
   head.fill(-1);
+  // Match lengths are measured a word at a time (equality of the words is
+  // endianness-blind), with a byte tail for the remainder.
+  const d32 = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const matchLen = (j: number, i: number, maxLen: number): number => {
+    let l = 0;
+    while (l + 4 <= maxLen && d32.getUint32(j + l) === d32.getUint32(i + l)) l += 4;
+    while (l < maxLen && data[j + l] === data[i + l]) l++;
+    return l;
+  };
   for (let i = 0; i + 3 < n; i++) {
     const h = (((data[i] * 251 + data[i + 1]) * 251 + data[i + 2]) * 251 + data[i + 3]) & 0xffff;
     let j = head[h];
     let bestLen = 0;
     let bestDist = 0;
+    let near8Len = 0, near8Dist = 0, near3Len = 0, near3Dist = 0;
     let chain = maxChain;
     const maxLen = Math.min(258, n - i);
+    // The chain is ordered nearest first, so the first candidate reaching
+    // a length threshold is the nearest match of at least that length.
     while (j >= 0 && chain > 0) {
       chain--;
       const d = i - j;
       if (d > 32768) break;
       // quick reject: byte at bestLen must match
       if (bestLen === 0 || data[j + bestLen] === data[i + bestLen]) {
-        let l = 0;
-        while (l < maxLen && data[j + l] === data[i + l]) l++;
-        if (l >= 3 && l > bestLen) {
-          bestLen = l;
-          bestDist = d;
-          if (l >= maxLen || l >= GOOD_LEN) break;
-          // a good match makes a long further search rarely pay
-          if (l >= 128) chain = Math.min(chain, 2);
-          else if (l >= 32) chain = Math.min(chain, 8);
+        const l = matchLen(j, i, maxLen);
+        if (l >= 3) {
+          if (near3Dist === 0) { near3Len = l; near3Dist = d; }
+          if (near8Dist === 0 && l >= 8) { near8Len = l; near8Dist = d; }
+          if (l > bestLen) {
+            bestLen = l;
+            bestDist = d;
+            if (l >= maxLen || l >= GOOD_LEN) break;
+            // a good match makes a long further search rarely pay
+            if (l >= 128) chain = Math.min(chain, 2);
+            else if (l >= 32) chain = Math.min(chain, 8);
+          }
         }
       }
       j = prev[j];
@@ -371,6 +404,8 @@ function findMatches(data: Uint8Array, maxChain: number): { len: Uint16Array; di
       len[i] = bestLen;
       dist[i] = bestDist;
     }
+    if (near8Dist !== 0) { len2[i] = near8Len; dist2[i] = near8Dist; }
+    if (near3Dist !== 0) { len3[i] = near3Len; dist3[i] = near3Dist; }
     prev[i] = head[h];
     head[h] = i;
   }
@@ -467,30 +502,51 @@ function dpParse(
   }
   const cost = pool.cost;
   const choiceLen = pool.choice; // 1 = literal, >=3 = match length
+  const choiceDist = pool.choiceDist;
+  const mlen2 = pool.mlen2, mdist2 = pool.mdist2, mlen3 = pool.mlen3, mdist3 = pool.mdist3;
   cost[n] = litCost[256];
   for (let i = n - 1; i >= 0; i--) {
     let best = litCost[data[i]] + cost[i + 1];
     let bestLen = 1;
+    let bestDc = 0;
     const ml = mlen[i];
     if (ml >= 3) {
       const dcCode = DIST_CODE_OF[mdist[i]];
       const dc = distCost[dcCode] + DIST_EXTRA[dcCode];
+      // The cheapest distance per length band: lengths the nearest
+      // >=3 match reaches may use its distance, lengths only the
+      // nearest >=8 match reaches may use that one, and longer lengths
+      // pay the longest match's distance.
+      let dc2 = dc, dc3 = dc;
+      const ml2 = mlen2[i], ml3 = mlen3[i];
+      if (ml2 >= 3) { const c2 = DIST_CODE_OF[mdist2[i]]; dc2 = Math.min(dc, distCost[c2] + DIST_EXTRA[c2]); }
+      if (ml3 >= 3) { const c3 = DIST_CODE_OF[mdist3[i]]; dc3 = Math.min(dc2, distCost[c3] + DIST_EXTRA[c3]); }
       const lim = Math.min(ml, n - i);
+      const lim2 = Math.min(ml2, lim), lim3 = Math.min(ml3, lim);
       for (let ci = 0; ci < CAND_LENS.length; ci++) {
         const l = CAND_LENS[ci];
         if (l > lim) break;
-        const c = lenAll[l] + dc + cost[i + l];
+        const dcl = l <= lim3 ? dc3 : l <= lim2 ? dc2 : dc;
+        const c = lenAll[l] + dcl + cost[i + l];
         if (c < best) {
           best = c;
           bestLen = l;
+          bestDc = dcl;
         }
       }
       if (!IS_CAND[lim]) {
-        const c = lenAll[lim] + dc + cost[i + lim];
+        const dcl = lim <= lim3 ? dc3 : lim <= lim2 ? dc2 : dc;
+        const c = lenAll[lim] + dcl + cost[i + lim];
         if (c < best) {
           best = c;
           bestLen = lim;
+          bestDc = dcl;
         }
+      }
+      if (bestLen >= 3) {
+        if (bestLen <= lim3 && bestDc === dc3 && dc3 < dc2 && dc3 < dc) choiceDist[i] = mdist3[i];
+        else if (bestLen <= lim2 && bestDc === dc2 && dc2 < dc) choiceDist[i] = mdist2[i];
+        else choiceDist[i] = mdist[i];
       }
     }
     cost[i] = best;
@@ -504,7 +560,7 @@ function dpParse(
       toks.push({ lit: true, sym: data[i], len: 1, dist: 0, pos: i });
       i++;
     } else {
-      toks.push({ lit: false, sym: 257 + LEN_CODE_OF[l], len: l, dist: mdist[i], pos: i });
+      toks.push({ lit: false, sym: 257 + LEN_CODE_OF[l], len: l, dist: choiceDist[i] || mdist[i], pos: i });
       i += l;
     }
   }
@@ -760,7 +816,8 @@ interface OpOptions { chain: number; splits: number[] }
 function opDeflate(data: Uint8Array, opts: OpOptions): Uint8Array {
   const found = findMatches(data, opts.chain);
   let toks = greedyTokens(data, found.len, found.dist);
-  for (let it = 0; it < 2; it++) {
+  const iters = data.length <= 1_000_000 ? 6 : data.length <= 2_000_000 ? 5 : 4;
+  for (let it = 0; it < iters; it++) {
     const { litFreq, distFreq } = statsOf(toks);
     toks = dpParse(data, found.len, found.dist, litFreq, distFreq);
   }
@@ -780,8 +837,8 @@ function opDeflate(data: Uint8Array, opts: OpOptions): Uint8Array {
 // where their gain lives). chain is the match finder's chain cap.
 function opOptionsFor(streamBytes: number, chain: number): OpOptions {
   return streamBytes <= 1_200_000
-    ? { chain, splits: [0, 131072, 262144, 524288] }
-    : { chain, splits: [0, 262144] };
+    ? { chain, splits: [0, 65536, 131072, 262144, 524288, 1048576] }
+    : { chain, splits: [0, 131072, 262144, 524288] };
 }
 // ---------- per-image optimisation ----------
 const EMPTY_ROWS = new Uint8Array(0);

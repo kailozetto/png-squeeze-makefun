@@ -13,7 +13,10 @@ stream is then written with the smallest of zlib level 9 and a built-in
 optimal-parse deflater (hash-chain match finding, an iterated
 dynamic-programming parse under a bit-cost model, and length-limited
 Huffman blocks at several split points, verified to round-trip before
-use).
+use). The parse prices each match length at the cheapest distance that
+actually achieves it — the longest match's distance, or the nearer
+distance of the closest match of at least eight, or of at least three,
+bytes — which is where a single-distance parse systematically overpays.
 
 Two properties are engineered in, because the sandbox gives the program
 one CPU, 512 MB and 60 seconds for the whole set:
