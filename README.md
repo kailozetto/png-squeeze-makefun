@@ -3,6 +3,30 @@
 Re-encodes each screenshot PNG losslessly in as few bytes as possible,
 quickly enough to finish well inside the sandbox's limits.
 
+## v5 (this version)
+
+v4 scored higher than v3 (728,892 vs 718,418 locally) but was rejected:
+the grader's single CPU timed it out. v5 keeps v4's distance-banded
+parse — each candidate length priced at the cheapest distance that
+actually achieves it — and trims the two knobs whose marginal bytes
+were small against their cost:
+
+- Cost-model iterations: 6/5/4 by stream size -> 3/3/2.
+- Block-split search: small streams 6 splits -> [0, 128 KiB, 512 KiB],
+  large streams 4 splits -> [0, 256 KiB].
+
+Measured on the official grade-local (process driver, practice set):
+
+- **Score 726,420** (v3: 718,418, v4: 728,892), 8/8 answered, passed,
+  L1 regrade reproduced byte for byte.
+- taskset -c 0 (1 CPU) full-set wall: **29.2 s** in a fast window;
+  in a slow window 55.3-57.3 s, faster than v3's 58.8-59.0 s measured
+  in the same window (v4: 74 s). Peak child RSS **300-321 MB**
+  (limit 512 MB).
+- A further cut to splits [0, 512 KiB] / [0] was measured at
+  721,125 (-5,295 for ~3% time) and rejected: the 256 KiB split on
+  large streams buys real bytes.
+
 For every instance the program decodes the stored RGBA PNG, then screens
 the lossless layouts the checker accepts (palette, grey, grey+alpha, RGB,
 RGBA, and tRNS-keyed forms when the image has exactly one transparent

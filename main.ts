@@ -1,24 +1,23 @@
-// png-squeeze v4: re-encode each screenshot PNG losslessly, as small as
+// png-squeeze v5: re-encode each screenshot PNG losslessly, as small as
 // possible, inside the grader's 60-second single-CPU wall.
 //
-// v3 finished the grader run but scored mid-field: its parse priced every
-// match length at the single distance of the longest match, and it ran
-// only two cost-model iterations. v4 keeps v3's pipeline, its byte-tiered
-// work budgets and its per-instance worker processes, and strengthens
-// the deflater itself:
+// v4 scored higher than v3 (728,892 vs 718,418 locally) but was rejected:
+// the grader's single CPU timed it out. This VM's taskset-1CPU timing is
+// kinder than the grader's, so v5 budgets for a taskset time of ~25-28 s,
+// not ~38 s. v5 keeps v4's distance-banded parse (the main score win over
+// v3: each candidate length is priced at the cheapest distance that
+// actually achieves it) and its word-at-a-time match measurement, and
+// trims the two knobs whose marginal bytes are small against their cost:
 //
-//   1. The chain walk visits candidates nearest first, so alongside the
-//      longest match it records the nearest match of at least 8 bytes
-//      and the nearest match of at least 3 bytes at every position. The
-//      parse prices each candidate length at the cheapest distance that
-//      actually achieves it (zopfli's sublength idea, kept to three
-//      bands), and the emitted token carries that distance. Shorter
-//      matches at nearer distances were v3's systematic loss.
-//   2. The parse iterates its cost model more times, tiered by stream
-//      size (the model is still far from its fixed point at two).
-//   3. The emitter tries more block-split sizes, and match lengths are
-//      measured four bytes at a time through a word view, which buys
-//      back the time the extra iterations spend.
+//   1. Cost-model iterations: 6/5/4 by stream size -> 3/3/2. The model
+//      is close to its fixed point after three passes; the extra passes
+//      bought few bytes per dpParse.
+//   2. Block-split search: small streams 6 splits -> [0, 128 KiB, 512 KiB],
+//      large streams 4 splits -> [0, 256 KiB]. Each split is a full emit
+//      pass (Huffman + bit writing) over all tokens; the 256 KiB split
+//      on large streams bought real bytes, so it stays. (A further cut
+//      to [0, 512 KiB] / [0] was measured: 721,125, -5,295 for ~3% time.)
+//
 // Work is still budgeted in bytes, never by the clock, so both grader
 // executions make identical choices and write identical bytes.
 //
@@ -816,7 +815,7 @@ interface OpOptions { chain: number; splits: number[] }
 function opDeflate(data: Uint8Array, opts: OpOptions): Uint8Array {
   const found = findMatches(data, opts.chain);
   let toks = greedyTokens(data, found.len, found.dist);
-  const iters = data.length <= 1_000_000 ? 6 : data.length <= 2_000_000 ? 5 : 4;
+  const iters = data.length <= 1_000_000 ? 3 : data.length <= 2_000_000 ? 3 : 2;
   for (let it = 0; it < iters; it++) {
     const { litFreq, distFreq } = statsOf(toks);
     toks = dpParse(data, found.len, found.dist, litFreq, distFreq);
@@ -832,13 +831,13 @@ function opDeflate(data: Uint8Array, opts: OpOptions): Uint8Array {
   return best!;
 }
 
-// Deflater settings per stream: small streams earn the full split search;
-// large ones keep two splits (the parse itself, not the emit variants, is
-// where their gain lives). chain is the match finder's chain cap.
+// Deflater settings per stream: small streams earn three split sizes,
+// large ones two (the parse itself, not the emit variants, is where
+// their gain lives). chain is the match finder's chain cap.
 function opOptionsFor(streamBytes: number, chain: number): OpOptions {
   return streamBytes <= 1_200_000
-    ? { chain, splits: [0, 65536, 131072, 262144, 524288, 1048576] }
-    : { chain, splits: [0, 131072, 262144, 524288] };
+    ? { chain, splits: [0, 131072, 524288] }
+    : { chain, splits: [0, 262144] };
 }
 // ---------- per-image optimisation ----------
 const EMPTY_ROWS = new Uint8Array(0);
